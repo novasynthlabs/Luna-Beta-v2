@@ -1,0 +1,26 @@
+[
+  {
+    "id": "01",
+    "label": "Luna 01",
+    "vrm": "/luna-static/models/Luna.vrm",
+    "thumb": "/luna-static/bg/Luna01.jpg"
+  },
+  {
+    "id": "02",
+    "label": "Luna 02",
+    "vrm": "/luna-static/models/Luna02.vrm",
+    "thumb": "/luna-static/bg/Luna02.jpg"
+  },
+  {
+    "id": "03",
+    "label": "Luna 03",
+    "vrm": "/luna-static/models/luna03.vrm",
+    "thumb": "/luna-static/bg/Luna03.jpg"
+  },
+  {
+    "id": "04",
+    "label": "Luna 04",
+    "vrm": "/luna-static/models/luna04.vrm",
+    "thumb": "/luna-static/bg/Luna04.jpg"
+  }
+]

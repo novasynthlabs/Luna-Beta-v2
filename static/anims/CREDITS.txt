@@ -1,0 +1,66 @@
+Animation credits
+=================
+
+standing_idle.vrma
+  Source: https://github.com/SkyeShark/claudes-body
+  Path: assets/animations/Standing Idle.vrma
+  Used as Luna's default natural waiting / standby body loop.
+  (Humanoid standing idle — arms at sides, soft life.)
+
+talking.vrma
+  Source: https://github.com/SkyeShark/claudes-body
+  Path: assets/animations/Talking.vrma
+  Used ONLY while Luna is speaking (voice/lips active).
+  Crossfaded with standing idle; head/neck tracks stripped so camera look stays free.
+
+standing_greeting.vrma
+  Source: https://github.com/SkyeShark/claudes-body
+  Path: assets/animations/Standing Greeting.vrma
+  Plays once when the user opens / logs into the UI, then returns to Standing Idle.
+  Viewer uses arms-only tracks + pauses head look-at during the clip
+  (full-body greeting + camera head tracking was shearing the neck).
+
+dismissing_gesture.vrma
+  Source: https://github.com/SkyeShark/claudes-body
+  Path: assets/animations/Dismissing Gesture.vrma
+  Plays when Luna’s reply mood is annoyed/angry (insulted), then returns to Standing Idle.
+
+Relax.vrma / LookAround.vrma
+  Source: https://github.com/tk256ailab/vrm-viewer
+  Path: VRMA/*.vrma
+  Fallback / optional mood gestures.
+
+VRMA_01.vrma / sample_idle.vrma
+  Source repo mirror: https://github.com/arkavo-org/VRMMetalKit
+  Original pack: VRoid Project / pixiv free VRMA set on BOOTH
+  (show-full-body style — too energetic for standby; kept for reference)
+
+Rest-pose fallback (procedural arms down)
+  Technique from: https://github.com/kotetsuy/AIzunda
+  (upperArm.z = ±1.30, lowerArm.y = ±0.25)
+
+idle.glb
+  Present in this folder but not used by the default viewer path (VRMA idle is preferred).
+  Source not separately tracked — treat as legacy; safe to omit from runtime credits.
+
+Clothing (outfit VRMs — not animation files)
+  Free VRoid custom items from BOOTH actually used on Luna outfits:
+
+  064_kupopo_knit
+    Kupopo Shop — Heart Knit Set (free)
+    https://booth.pm/en/items/7634295
+    Zip: 064_kupopo_knit.zip
+
+  kuro_Vest
+    くろの倉庫 (kurosakiworks) — vest coord set (free)
+    https://booth.pm/en/items/8144918
+    Zip: kuro_Vest.zip
+
+  NicorinSHOP_FreeGift_WomensUnderwearSet
+    NicorinSHOP - VRoid — FREE GIFT Women’s Underwear Set
+    https://booth.pm/en/items/2527939
+
+  Character base: VRoid Studio. Respect each BOOTH item’s license notes.
+
+If you redistribute Luna, keep this credits file.
+See also: README.md → Credits & Attribution.

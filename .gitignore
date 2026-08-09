@@ -1,0 +1,97 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+.eggs/
+dist/
+build/
+*.manifest
+*.spec
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# ---- Luna runtime / local state ----
+data/*
+!data/.gitkeep
+
+# Local companion memory (personal; never commit)
+luna_user_memory.json
+luna_self_memory.json
+
+# Transient TTS (regenerated at runtime)
+static/tts/latest.mp3
+static/tts/*.mp3
+static/tts/signal.json
+
+# Gradio / local caches
+.gradio/
+*.log
+luna_*.log
+*_out.log
+*_err.log
+crash_log.txt
+manual_*.log
+wd_test.txt
+
+# Personal / local-only launch helpers
+_run_logged.bat
+watchdog_luna.ps1
+
+# Internal / not for public tree
+docs/dev/
+PROGRESS.md
+HOW_TO_RUN.txt
+UTSUWA_SETUP.txt
+SESSION_HANDOFF.md
+tools/_test_*.py
+tools/_verify_*.py
+tools/*diagnostic*.py
+tools/*stress*.py
+memory/canary_wipe_test.py
+
+# ---- Official Luna VRMs only (ignore random user drops) ----
+static/models/*
+!static/models/Luna.vrm
+!static/models/Luna02.vrm
+!static/models/luna03.vrm
+!static/models/luna04.vrm
+!static/models/.gitkeep
+
+# Optional second UI model folder
+web/models/*
+!web/models/.gitkeep
+
+# ---- OS / editor ----
+Thumbs.db
+Desktop.ini
+.DS_Store
+ehthumbs.db
+*~
+*.swp
+*.swo
+.idea/
+.vscode/
+*.code-workspace
+
+# ---- Large / unnecessary local files ----
+# Temp / generated images with opaque names (prefer named assets only)
+static/bg/grok-image-*.jpg
+
+# Python tooling
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Claude">
+  <!-- Anthropic / Claude — warm starburst mark -->
+  <rect width="64" height="64" rx="14" fill="#1a1210"/>
+  <g fill="#D97757">
+    <path d="M32 10l3.2 14.2L48 20.5 38.5 30.2 49 38l-14.5-1.8L32 50l-2.5-13.8L15 38l10.5-7.8L16 20.5l12.8 3.7L32 10z"/>
+  </g>
+  <circle cx="32" cy="30" r="6.5" fill="#F4A183"/>
+</svg>

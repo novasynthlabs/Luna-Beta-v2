@@ -1,0 +1,1208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Luna VRM</title>
+  <style>
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+      background: #121216 url("/luna-static/bg/luna_bg.jpg") center center / cover no-repeat fixed;
+      font-family: "Segoe UI", system-ui, sans-serif;
+    }
+    #c {
+      width: 100%; height: 100%; display: block; background: transparent;
+      touch-action: none;
+      cursor: grab;
+    }
+    #c:active { cursor: grabbing; }
+    /* Status / outfit chrome live in the parent Gradio UI — canvas only here */
+    #status {
+      display: none !important;
+    }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+      "@pixiv/three-vrm": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.3.4/lib/three-vrm.module.js",
+      "@pixiv/three-vrm-animation": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm-animation@3.3.4/lib/three-vrm-animation.module.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <div id="status">Loading VRM…</div>
+
+  <script type="module">
+    /**
+     * Luna viewer
+     * - Calm standing pose + soft breathing (always)
+     * - Lip-sync from TTS URL (decodeAudioData + Analyser)
+     * - One-shot face/body mood per reply (not looped)
+     * - Official outfit swap via parent postMessage (luna-set-outfit)
+     *   Catalog: /luna-static/outfits.json (shared with Gradio UI strip)
+     */
+    import * as THREE from "three";
+    import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+    import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+    import { VRMLoaderPlugin, VRMUtils } from "@pixiv/three-vrm";
+    import { createVRMAnimationClip, VRMAnimationLoaderPlugin } from "@pixiv/three-vrm-animation";
+
+    const statusEl = document.getElementById("status");
+    const canvas = document.getElementById("c");
+    const params = new URLSearchParams(location.search);
+
+    /** Fallback if outfits.json cannot be fetched */
+    const OUTFITS_FALLBACK = [
+      { id: "01", label: "Luna 01", vrm: "/luna-static/models/Luna.vrm", thumb: "/luna-static/bg/Luna01.jpg" },
+      { id: "02", label: "Luna 02", vrm: "/luna-static/models/Luna02.vrm", thumb: "/luna-static/bg/Luna02.jpg" },
+      { id: "03", label: "Luna 03", vrm: "/luna-static/models/luna03.vrm", thumb: "/luna-static/bg/Luna03.jpg" },
+      { id: "04", label: "Luna 04", vrm: "/luna-static/models/luna04.vrm", thumb: "/luna-static/bg/Luna04.jpg" },
+    ];
+
+    async function loadOutfitCatalog() {
+      try {
+        const res = await fetch("/luna-static/outfits.json?t=" + Date.now(), { cache: "no-store" });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        if (!Array.isArray(data) || !data.length) throw new Error("empty catalog");
+        return data;
+      } catch (e) {
+        console.warn("[Luna] outfits.json load failed, using fallback:", e);
+        return OUTFITS_FALLBACK;
+      }
+    }
+
+    const OUTFITS = await loadOutfitCatalog();
+    const DEFAULT_OUTFIT_ID = (OUTFITS[0] && OUTFITS[0].id) || "01";
+    const OUTFIT_BY_ID = Object.fromEntries(OUTFITS.map((o) => [o.id, o]));
+
+    function resolveOutfitId(raw) {
+      const id = String(raw || "").trim();
+      if (OUTFIT_BY_ID[id]) return id;
+      // Accept short aliases: "1", "Luna01", "luna.vrm", etc.
+      const low = id.toLowerCase().replace(/^luna\s*/i, "");
+      for (const o of OUTFITS) {
+        if (o.id === low || o.id === low.padStart(2, "0")) return o.id;
+        if (o.vrm.toLowerCase().endsWith("/" + low) || o.vrm.toLowerCase().endsWith(low)) {
+          return o.id;
+        }
+      }
+      return DEFAULT_OUTFIT_ID;
+    }
+
+    let currentOutfitId = resolveOutfitId(params.get("outfit") || DEFAULT_OUTFIT_ID);
+    let avatarLoadGen = 0; // cancels stale loads when user clicks quickly
+    let avatarLoading = false;
+    /** Outfit id currently being loaded (not yet currentOutfitId). */
+    let loadingOutfitId = null;
+
+    // Shared VRMA clips — same pack for every outfit
+    // Natural human waiting idle (GitHub: SkyeShark/claudes-body Standing Idle)
+    const IDLE_VRMA_URL = params.get("idle") || "/luna-static/anims/standing_idle.vrma";
+    // Natural talking / arm gesture loop (same pack — used ONLY while speaking)
+    const TALK_VRMA_URL = params.get("talk") || "/luna-static/anims/talking.vrma";
+    // One-shot body gestures (same pack)
+    const GREET_VRMA_URL = params.get("greet") || "/luna-static/anims/standing_greeting.vrma";
+    const DISMISS_VRMA_URL = params.get("dismiss") || "/luna-static/anims/dismissing_gesture.vrma";
+
+    function setStatus(t) { statusEl.textContent = t; }
+
+    let vrm = null;
+    let bones = {};
+    let idleMixer = null;
+    let useVrmaIdle = false;
+    /** Animation actions on idleMixer */
+    let idleAction = null;
+    let talkAction = null;
+    let hasTalkClip = false;
+    /** One-shot gesture clips + active action */
+    const gestureClips = { greeting: null, dismiss: null };
+    let gestureAction = null;
+    /** 'greeting' | 'dismiss' | null */
+    let activeGesture = null;
+    let gestureWeight = 0;
+    let lastDismissSignalId = null;
+
+    // Lip-sync
+    let talking = false;
+    let audioLevel = 0;
+    let mouthOpen = 0;
+    let audioCtx = null;
+    let lipRaf = null;
+    let activeSource = null;
+    let activeAnalyser = null;
+    let lastSignalId = null;
+
+    // One-shot mood (not a loop): peaks when reply arrives, decays after speech
+    let emotion = "relaxed";
+    let moodStrength = 0;       // 0..1 current blend
+    let moodTarget = 0;         // peak target for this reply
+    let moodHoldUntil = 0;      // ms timestamp — hold peak while speaking
+    let moodSetAt = 0;
+
+    // Face blend shapes for each mood
+    // Soft face weights — readable but not cartoonish
+    const EMOTION_FACE = {
+      neutral:   { happy: 0.05, sad: 0,    angry: 0,    relaxed: 0.18, surprised: 0 },
+      relaxed:   { happy: 0.08, sad: 0,    angry: 0,    relaxed: 0.35, surprised: 0 },
+      happy:     { happy: 0.38, sad: 0,    angry: 0,    relaxed: 0.12, surprised: 0 },
+      excited:   { happy: 0.48, sad: 0,    angry: 0,    relaxed: 0.08, surprised: 0.1 },
+      sad:       { happy: 0,    sad: 0.4,  angry: 0,    relaxed: 0.06, surprised: 0 },
+      annoyed:   { happy: 0,    sad: 0.08, angry: 0.32, relaxed: 0,    surprised: 0 },
+      angry:     { happy: 0,    sad: 0.06, angry: 0.42, relaxed: 0,    surprised: 0 },
+      surprised: { happy: 0.06, sad: 0,    angry: 0,    relaxed: 0,    surprised: 0.4 },
+      shy:       { happy: 0.22, sad: 0.06, angry: 0,    relaxed: 0.12, surprised: 0.04 },
+      thinking:  { happy: 0.04, sad: 0,    angry: 0,    relaxed: 0.28, surprised: 0 },
+    };
+
+    // Very subtle body offsets — calm companion, not theatrical
+    const EMOTION_BODY = {
+      neutral:   { headX: 0,     headY: 0,     headZ: 0,     spineX: 0,     chestX: 0 },
+      relaxed:   { headX: 0.01,  headY: 0.015, headZ: 0.01,  spineX: 0.01,  chestX: 0.005 },
+      happy:     { headX: -0.015,headY: 0.01,  headZ: 0.01,  spineX: -0.01, chestX: -0.01 },
+      excited:   { headX: -0.025,headY: 0,     headZ: 0,     spineX: -0.02, chestX: -0.015 },
+      sad:       { headX: 0.05,  headY: 0.02,  headZ: -0.015,spineX: 0.035, chestX: 0.02 },
+      annoyed:   { headX: 0.02,  headY: -0.02, headZ: 0.01,  spineX: 0.01,  chestX: 0.015 },
+      angry:     { headX: 0.015, headY: 0,     headZ: 0,     spineX: 0.015, chestX: 0.02 },
+      surprised: { headX: -0.03, headY: 0,     headZ: 0,     spineX: -0.02, chestX: -0.015 },
+      shy:       { headX: 0.03,  headY: 0.04,  headZ: 0.025, spineX: 0.015, chestX: 0.01 },
+      thinking:  { headX: 0.02,  headY: -0.03, headZ: 0.015, spineX: 0.01,  chestX: 0.005 },
+    };
+    // Soft mood body overlay only (tiny) — main idle is NATURAL_REST below
+    let bodyBlend = {
+      headX: 0, headY: 0, headZ: 0, spineX: 0, chestX: 0,
+    };
+
+    // -------------------------------------------------------------------------
+    // Life layers (tunable)
+    //  - Speaking arms: real VRMA "Talking" loop (not procedural shoulder hacks)
+    //  - Look: eyes + light head only (unchanged, works well)
+    // -------------------------------------------------------------------------
+    const LIFE = {
+      /** How strong the talking arm clip blends in (0..1) */
+      talkArmIntensity: 0.92,
+      /** One-shot gesture strength (greeting / dismiss) */
+      gestureIntensity: 1.0,
+      lookIntensity: 1.0,
+      /** Blend-in / blend-out to/from talking arms (seconds) */
+      speakInTau: 0.35,
+      speakOutTau: 0.8, // smooth return to standing idle
+      gestureInTau: 0.22,
+      gestureOutTau: 0.45,
+      /** Look: eyes lead; head follows only a little (max ≈ 12–14°) */
+      lookHeadYawMax: (13 * Math.PI) / 180,
+      lookHeadPitchMax: (10 * Math.PI) / 180,
+      lookHeadFollow: 0.32,
+      lookNeckFollow: 0.18,
+      lookSmooth: 0.07,
+    };
+
+    /** true while typing/generating a reply (no audio yet) */
+    let generating = false;
+    /** 0..1 blend weight: idle ↔ talking VRMA */
+    let speakWeight = 0;
+
+    /** Smoothed light head tracking toward camera (eyes use VRM lookAt) */
+    let lookHead = { yaw: 0, pitch: 0 };
+    const _headWorld = new THREE.Vector3();
+    const _toCam = new THREE.Vector3();
+    const _lookTarget = new THREE.Vector3();
+
+    function speechBodyWanted() {
+      // Talking arms ONLY while voice/lips are active — not while "Luna is typing…"
+      // Also pause talk-arms while a one-shot gesture owns the body
+      return !!talking && !activeGesture;
+    }
+
+    /**
+     * Play a one-shot body gesture, then return to standing idle.
+     * @param {'greeting'|'dismiss'} name
+     */
+    function playOneShotGesture(name) {
+      if (!idleMixer || !gestureClips[name]) {
+        console.warn("[Luna] gesture missing:", name);
+        return;
+      }
+      // Don't re-trigger the same gesture mid-play
+      if (activeGesture === name && gestureAction && gestureAction.isRunning()) return;
+
+      // Fade out previous one-shot if any
+      if (gestureAction && gestureAction !== idleAction) {
+        try {
+          gestureAction.fadeOut(0.15);
+          gestureAction.enabled = false;
+        } catch (_) {}
+      }
+
+      const clip = gestureClips[name];
+      gestureAction = idleMixer.clipAction(clip);
+      gestureAction.reset();
+      gestureAction.setLoop(THREE.LoopOnce, 1);
+      gestureAction.clampWhenFinished = true;
+      gestureAction.enabled = true;
+      gestureAction.setEffectiveWeight(0);
+      gestureAction.play();
+      activeGesture = name;
+      // Weight ramps in via updateBodyAnimWeights
+      console.log("[Luna] gesture:", name);
+      if (name === "greeting") setStatus("Hello…");
+      if (name === "dismiss") setStatus("Not cool…");
+    }
+
+    function endActiveGesture() {
+      if (!activeGesture) return;
+      activeGesture = null;
+      // gestureWeight eases out in updateBodyAnimWeights → idle returns
+    }
+
+    /**
+     * Crossfade: standing idle ↔ talking arms ↔ one-shot gestures.
+     * Greeting / dismiss own the body briefly, then idle.
+     * Head/neck tracks stripped from talk+gestures so look tracking stays clean.
+     */
+    function updateBodyAnimWeights(dt) {
+      // --- talk weight (only while speaking, not during one-shots) ---
+      const wantTalk = speechBodyWanted();
+      const talkTarget = wantTalk ? 1 : 0;
+      const talkTau = wantTalk ? LIFE.speakInTau : LIFE.speakOutTau;
+      const talkK = 1 - Math.exp(-Math.max(dt, 1e-4) / Math.max(talkTau, 0.05));
+      speakWeight += (talkTarget - speakWeight) * talkK;
+      if (speakWeight < 0.001) speakWeight = 0;
+      if (speakWeight > 0.999 && wantTalk) speakWeight = 1;
+
+      // --- one-shot gesture weight (finished event clears activeGesture) ---
+      // Fallback if mixer event is missed: clip reached the end
+      if (
+        activeGesture &&
+        gestureAction &&
+        gestureAction.getClip &&
+        gestureAction.time >= (gestureAction.getClip().duration || 999) - 0.05
+      ) {
+        endActiveGesture();
+      }
+
+      const gestTarget = activeGesture ? 1 : 0;
+      const gestTau = activeGesture ? LIFE.gestureInTau : LIFE.gestureOutTau;
+      const gestK = 1 - Math.exp(-Math.max(dt, 1e-4) / Math.max(gestTau, 0.05));
+      gestureWeight += (gestTarget - gestureWeight) * gestK;
+      if (gestureWeight < 0.001) {
+        gestureWeight = 0;
+        if (gestureAction && !activeGesture) {
+          gestureAction.enabled = false;
+          gestureAction.setEffectiveWeight(0);
+        }
+      }
+      if (gestureWeight > 0.999 && activeGesture) gestureWeight = 1;
+
+      if (!idleAction) return;
+
+      const gW = gestureWeight * LIFE.gestureIntensity;
+      const talkW = speakWeight * LIFE.talkArmIntensity * (1 - gW);
+      // Exclusive weights (must sum ≤ 1). Greeting/dismiss clips are arms-only, so
+      // when gW is high the torso/head simply hold their last idle sample for a beat
+      // — better than blending full-spine greeting + look-at (demon neck).
+      const idleW = Math.max(0, 1 - talkW - gW);
+
+      idleAction.enabled = idleW > 0.001;
+      idleAction.setEffectiveWeight(idleW);
+
+      if (talkAction && hasTalkClip) {
+        talkAction.enabled = talkW > 0.001;
+        talkAction.setEffectiveWeight(talkW);
+        if (talkW > 0.01 && !talkAction.isRunning()) {
+          talkAction.reset();
+          talkAction.play();
+        }
+      }
+
+      if (gestureAction) {
+        gestureAction.enabled = gW > 0.001;
+        gestureAction.setEffectiveWeight(gW);
+      }
+    }
+
+    /** Insulted / dismissive reaction — annoyed or angry mood */
+    function maybePlayDismissForEmotion(emo, signalId) {
+      const e = String(emo || "").toLowerCase();
+      if (e !== "annoyed" && e !== "angry") return;
+      if (signalId != null && signalId === lastDismissSignalId) return;
+      if (signalId != null) lastDismissSignalId = signalId;
+      // Don't interrupt the login greeting mid-wave
+      if (activeGesture === "greeting") return;
+      playOneShotGesture("dismiss");
+    }
+
+    /**
+     * Eyes always toward the camera; head follows only a little (capped).
+     * During one-shot gestures (greeting / dismiss), skip additive head/neck —
+     * the clip already poses the upper body; layering look-on-top twists the
+     * neck into "demon roll" territory.
+     */
+    function updateLookTracking(dt) {
+      if (!vrm || !bones.head) return;
+      let inten = LIFE.lookIntensity;
+      if (inten < 0.001) return;
+
+      // Fade out head-follow while a body gesture owns the torso
+      const gestBlock = Math.max(gestureWeight, activeGesture ? 0.85 : 0);
+      const headLookScale = THREE.MathUtils.clamp(1 - gestBlock, 0, 1);
+
+      // Eyes → camera (primary) — always ok, even during the wave
+      if (vrm.lookAt) {
+        try {
+          _lookTarget.copy(camera.position);
+          // Tiny idle micro-wander so eyes aren't laser-locked when still
+          if (!speechBodyWanted() && headLookScale > 0.5) {
+            const t = clock.elapsedTime;
+            _lookTarget.x += Math.sin(t * 0.15) * 0.02;
+            _lookTarget.y += Math.sin(t * 0.12 + 0.5) * 0.012;
+          }
+          vrm.lookAt.lookAt(_lookTarget);
+        } catch (_) {}
+      }
+
+      // Ease look offsets back to zero while gesturing so we don't "snap" after
+      if (headLookScale < 0.05) {
+        const ease = 1 - Math.exp(-Math.max(dt, 1e-4) / 0.12);
+        lookHead.yaw += (0 - lookHead.yaw) * ease;
+        lookHead.pitch += (0 - lookHead.pitch) * ease;
+        return;
+      }
+
+      // Light head / neck toward camera (secondary) — idle / talk only
+      bones.head.getWorldPosition(_headWorld);
+      _toCam.subVectors(camera.position, _headWorld);
+      const distXZ = Math.sqrt(_toCam.x * _toCam.x + _toCam.z * _toCam.z) || 1e-4;
+      // Model faces roughly +Z toward a camera on +Z after VRM0 rotate
+      let yaw = Math.atan2(_toCam.x, _toCam.z);
+      let pitch = Math.atan2(_toCam.y, distXZ);
+      // Only a fraction of the full angle; clamp hard so she never fully turns
+      yaw = THREE.MathUtils.clamp(
+        yaw * LIFE.lookHeadFollow,
+        -LIFE.lookHeadYawMax,
+        LIFE.lookHeadYawMax
+      );
+      pitch = THREE.MathUtils.clamp(
+        -pitch * LIFE.lookHeadFollow * 0.85,
+        -LIFE.lookHeadPitchMax,
+        LIFE.lookHeadPitchMax
+      );
+
+      const sk = 1 - Math.exp(-Math.max(dt, 1e-4) / 0.18);
+      const smooth = Math.max(LIFE.lookSmooth, sk * 0.5);
+      lookHead.yaw += (yaw - lookHead.yaw) * smooth;
+      lookHead.pitch += (pitch - lookHead.pitch) * smooth;
+
+      inten *= headLookScale;
+      const hy = lookHead.yaw * inten;
+      const hp = lookHead.pitch * inten;
+      bones.head.rotation.y += hy;
+      bones.head.rotation.x += hp;
+      if (bones.neck) {
+        bones.neck.rotation.y += hy * (LIFE.lookNeckFollow / Math.max(LIFE.lookHeadFollow, 0.01));
+        bones.neck.rotation.x += hp * 0.55;
+      }
+    }
+
+    function ensureAudioCtx() {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === "suspended") audioCtx.resume();
+      return audioCtx;
+    }
+
+    function stopLipLoop() {
+      if (lipRaf) cancelAnimationFrame(lipRaf);
+      lipRaf = null;
+      talking = false;
+      generating = false;
+      audioLevel = 0;
+      if (activeSource) {
+        try { activeSource.stop(); } catch (_) {}
+        activeSource = null;
+      }
+      activeAnalyser = null;
+      // After speech: start fading mood; talk-arm weight eases via updateTalkArmBlend
+      moodHoldUntil = performance.now() + 600;
+      moodTarget = 0.12;
+    }
+
+    function lipLoop() {
+      if (activeAnalyser) {
+        const data = new Uint8Array(activeAnalyser.fftSize);
+        activeAnalyser.getByteTimeDomainData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) {
+          const v = (data[i] - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / data.length);
+        // Gentler boost so mouth isn't flapping hard
+        audioLevel = Math.min(0.75, Math.max(0, (rms - 0.012) * 7.5));
+        talking = true;
+        // Hold soft mood while speaking
+        moodHoldUntil = performance.now() + 200;
+        if (moodTarget < 0.4) moodTarget = 0.45;
+      } else if (talking) {
+        const t = performance.now() / 1000;
+        audioLevel = 0.12 + Math.abs(Math.sin(t * 12)) * 0.28;
+      } else {
+        return;
+      }
+      lipRaf = requestAnimationFrame(lipLoop);
+    }
+
+    /**
+     * Drive mouth from TTS amplitude.
+     * Gradio plays the audible audio; we decode the same file silently for analysis
+     * (gain=0) so lips match without double-speaking.
+     * If silent analysis fails, fall back to audible play in this iframe.
+     */
+    async function playTtsFromUrl(url, emotionHint, audibleFallback = true) {
+      if (!url) return;
+      stopLipLoop();
+      if (emotionHint) triggerMood(emotionHint, true);
+
+      const full = url.includes("?") ? url : (url + "?t=" + Date.now());
+      try {
+        const ctx = ensureAudioCtx();
+        const res = await fetch(full, { cache: "no-store", credentials: "same-origin" });
+        if (!res.ok) throw new Error("TTS fetch " + res.status);
+        const arr = await res.arrayBuffer();
+        const buffer = await ctx.decodeAudioData(arr.slice(0));
+
+        const source = ctx.createBufferSource();
+        source.buffer = buffer;
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 1024;
+        analyser.smoothingTimeConstant = 0.28;
+        const gain = ctx.createGain();
+        // Silent analysis while Gradio speaks; if no Gradio, use audibleFallback
+        gain.gain.value = audibleFallback ? 0.0 : 1.0;
+
+        source.connect(analyser);
+        analyser.connect(gain);
+        gain.connect(ctx.destination);
+
+        activeSource = source;
+        activeAnalyser = analyser;
+        talking = true;
+        moodTarget = 0.75;
+        moodHoldUntil = performance.now() + buffer.duration * 1000 + 200;
+
+        source.onended = () => {
+          stopLipLoop();
+          setStatus("Luna ready — mood + lip-sync");
+        };
+        source.start(0);
+        lipLoop();
+        setStatus("Speaking… (" + (emotion || "relaxed") + ")");
+
+        // If silent mode and levels stay near 0, bump to procedural chatter
+        setTimeout(() => {
+          if (talking && audioLevel < 0.02) {
+            activeAnalyser = null; // lipLoop will use procedural
+          }
+        }, 400);
+      } catch (e) {
+        console.warn("[Luna] TTS lip-sync failed:", e);
+        talking = true;
+        activeAnalyser = null;
+        moodTarget = 0.6;
+        moodHoldUntil = performance.now() + 3500;
+        lipLoop();
+        setTimeout(() => stopLipLoop(), 4000);
+      }
+    }
+
+    /** Poll Python-written signal.json — no Gradio JS required */
+    async function pollSignal() {
+      try {
+        const res = await fetch("/luna-static/tts/signal.json?t=" + Date.now(), {
+          cache: "no-store",
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data || data.id == null) return;
+        if (data.id === lastSignalId) return;
+        lastSignalId = data.id;
+
+        const emo = data.emotion || "relaxed";
+        const activity = String(data.activity || "").toLowerCase();
+        const statusMsg = (data.status && String(data.status).trim()) || "";
+
+        // Subconscious / idle status line under the avatar
+        // (Reflecting…, Speaking…, Mood: …) — never forces chat text
+        if (statusMsg) {
+          setStatus(statusMsg);
+        }
+
+        // Quiet background reflection — soft thinking face, no speak-body
+        if (activity === "reflecting") {
+          generating = false;
+          triggerMood(emo || "thinking", false);
+          if (!statusMsg) setStatus("Reflecting…");
+          return;
+        }
+
+        if (activity === "thinking" && !data.has_audio) {
+          // Face/mood only while she thinks — keep standing idle arms until TTS starts
+          generating = true;
+          talking = false;
+          triggerMood(emo || "thinking", false);
+          if (!statusMsg) setStatus("Luna is typing…");
+          return;
+        }
+
+        if (activity === "idle") {
+          generating = false;
+        }
+
+        triggerMood(emo, !!data.has_audio);
+        // Insulted → Dismissing Gesture once per reply, then idle
+        maybePlayDismissForEmotion(emo, data.id);
+
+        if (data.has_audio && data.tts) {
+          generating = false;
+          // Silent amplitude analysis; Gradio Audio plays the real sound
+          await playTtsFromUrl(data.tts, emo, true);
+        } else {
+          // Mood only (no voice)
+          if (activity === "speaking") generating = false;
+          moodHoldUntil = performance.now() + 2500;
+          if (!statusMsg && !talking) {
+            setStatus("Mood: " + (emotion || emo || "relaxed"));
+          }
+        }
+      } catch (_) {
+        // ignore poll errors
+      }
+    }
+    setInterval(pollSignal, 250);
+    // Unlock audio on first gesture (browser policy)
+    window.addEventListener("pointerdown", () => { try { ensureAudioCtx(); } catch (_) {} }, { once: true });
+
+    /** Fire a one-shot mood for this reply (does not loop). */
+    function triggerMood(name, fromSpeech) {
+      const key = String(name || "relaxed").toLowerCase();
+      emotion = EMOTION_FACE[key] ? key : "relaxed";
+      moodSetAt = performance.now();
+      // Softer peak — readable, not over-acted
+      moodTarget = fromSpeech ? 0.55 : 0.48;
+      moodHoldUntil = performance.now() + (fromSpeech ? 600 : 2200);
+      moodStrength = Math.max(moodStrength, 0.35);
+      setStatus("Mood: " + emotion);
+    }
+
+    function updateMoodStrength(now) {
+      if (now < moodHoldUntil || talking) {
+        moodStrength += (moodTarget - moodStrength) * 0.08;
+      } else {
+        // Gentle return to calm idle
+        moodTarget = 0.12;
+        moodStrength += (moodTarget - moodStrength) * 0.035;
+        if (moodStrength < 0.14 && emotion !== "relaxed") {
+          emotion = "relaxed";
+        }
+      }
+    }
+
+    window.addEventListener("message", (ev) => {
+      let d = ev.data;
+      // Some hosts stringify postMessage payloads
+      if (typeof d === "string") {
+        try {
+          d = JSON.parse(d);
+        } catch (_) {
+          return;
+        }
+      }
+      if (!d || typeof d !== "object") return;
+      if (d.type === "luna-emotion") {
+        triggerMood(d.emotion, false);
+        if (typeof d.strength === "number") {
+          moodTarget = Math.max(0.2, Math.min(1, d.strength));
+        }
+      }
+      if (d.type === "luna-play-tts" && d.url) {
+        playTtsFromUrl(d.url, d.emotion);
+      }
+      if (d.type === "luna-stop-tts") stopLipLoop();
+      if (d.type === "luna-speak") {
+        talking = true;
+        if (d.emotion) triggerMood(d.emotion, true);
+        if (!lipRaf) lipLoop();
+      }
+      if (d.type === "luna-talk") {
+        talking = !!d.talking;
+        if (!talking) stopLipLoop();
+      }
+      if (d.type === "luna-level") {
+        audioLevel = Math.max(0, Math.min(1, Number(d.level) || 0));
+        talking = audioLevel > 0.02 || !!d.talking;
+      }
+      if (d.type === "luna-set-outfit") {
+        const id = resolveOutfitId(d.id || d.outfit || d.outfitId);
+        console.log("[Luna] luna-set-outfit received:", id);
+        selectOutfit(id, { playGreeting: !!d.playGreeting });
+      }
+    });
+
+    // --- Scene ---
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+    renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(30, 1, 0.1, 20);
+    camera.position.set(0, 1.35, 2.2);
+
+    const controls = new OrbitControls(camera, canvas);
+    controls.target.set(0, 1.2, 0);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.08;
+    controls.enableRotate = true;
+    controls.enableZoom = true;
+    controls.enablePan = true;
+    controls.minDistance = 0.6;
+    controls.maxDistance = 6;
+    canvas.style.pointerEvents = "auto";
+    canvas.style.touchAction = "none";
+
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x444466, 1.1));
+    const key = new THREE.DirectionalLight(0xffffff, 1.3);
+    key.position.set(1.2, 1.8, 1.5);
+    scene.add(key);
+
+    const floor = new THREE.Mesh(
+      new THREE.CircleGeometry(0.5, 32),
+      new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.2 })
+    );
+    floor.rotation.x = -Math.PI / 2;
+    floor.position.y = 0.01;
+    scene.add(floor);
+
+    function resize() {
+      const w = canvas.clientWidth || window.innerWidth || 1;
+      const h = canvas.clientHeight || window.innerHeight || 1;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h, false);
+    }
+    window.addEventListener("resize", resize);
+    resize();
+
+    function cacheBones() {
+      bones = {};
+      const humanoid = vrm && vrm.humanoid;
+      const names = [
+        "hips", "spine", "chest", "upperChest", "neck", "head",
+        "leftShoulder", "rightShoulder",
+        "leftUpperArm", "rightUpperArm",
+        "leftLowerArm", "rightLowerArm",
+        "leftHand", "rightHand",
+      ];
+      if (humanoid) {
+        for (const n of names) {
+          let node = null;
+          try { node = humanoid.getNormalizedBoneNode(n); } catch (_) {}
+          if (!node) { try { node = humanoid.getRawBoneNode(n); } catch (_) {} }
+          if (node) bones[n] = node;
+        }
+      }
+      return !!(bones.leftUpperArm && bones.rightUpperArm);
+    }
+
+    function lerpBody(target, speed) {
+      for (const k of Object.keys(target)) {
+        const cur = bodyBlend[k] ?? 0;
+        bodyBlend[k] = cur + (target[k] - cur) * speed;
+      }
+    }
+
+    /**
+     * Proven natural arm hang (AIzunda / three-vrm community rest pose).
+     * Only Z on upper arms + soft elbow Y — no multi-axis "broken mannequin" pose.
+     * Used only when Standing Idle VRMA is not playing.
+     */
+    function applyRestPose() {
+      if (bones.leftUpperArm) bones.leftUpperArm.rotation.z = -1.30;
+      if (bones.rightUpperArm) bones.rightUpperArm.rotation.z = 1.30;
+      if (bones.leftLowerArm) bones.leftLowerArm.rotation.y = 0.25;
+      if (bones.rightLowerArm) bones.rightLowerArm.rotation.y = -0.25;
+    }
+
+    /**
+     * Body idle:
+     *  - Preferred: loop Standing Idle .vrma (real human waiting motion)
+     *  - Fallback: arms hang naturally + soft breath/sway on torso/head
+     * Face / mouth stay in applyFace() always.
+     */
+    function applyCalmIdle(t, dt) {
+      if (!vrm) return;
+
+      // Real VRMA drives the full body — do not overwrite bones.
+      // Speak body language + look tracking are applied additively after this.
+      if (useVrmaIdle && idleMixer) {
+        if (!talking && !generating) setStatus("Standing idle · waiting");
+        return;
+      }
+
+      // --- Procedural fallback (natural hang + life) ---
+      applyRestPose();
+
+      const breath = Math.sin(t * 2 * Math.PI * 0.25) * 0.012;
+      const sway = Math.sin(t * 2 * Math.PI * 0.13) * 0.02;
+      const sway2 = Math.sin(t * 2 * Math.PI * 0.17 + 0.7) * 0.012;
+
+      const emo = EMOTION_BODY[emotion] || EMOTION_BODY.relaxed;
+      const target = {
+        headX: (emo.headX || 0) * moodStrength,
+        headY: (emo.headY || 0) * moodStrength,
+        headZ: (emo.headZ || 0) * moodStrength,
+        spineX: (emo.spineX || 0) * moodStrength,
+        chestX: (emo.chestX || 0) * moodStrength,
+      };
+      lerpBody(target, 0.08);
+      const m = bodyBlend;
+
+      if (bones.spine) {
+        bones.spine.rotation.x = breath * 1.0 + (m.spineX || 0);
+        bones.spine.rotation.z = sway;
+      }
+      if (bones.chest) {
+        bones.chest.rotation.x = breath * 0.65 + (m.chestX || 0);
+        bones.chest.rotation.z = sway2;
+      }
+      if (bones.upperChest) {
+        bones.upperChest.rotation.x = breath * 0.4;
+      }
+      if (bones.neck) {
+        bones.neck.rotation.z = sway * 0.5;
+        bones.neck.rotation.x = (m.headX || 0) * 0.4;
+        bones.neck.rotation.y = (m.headY || 0) * 0.4;
+      }
+      if (bones.head) {
+        bones.head.rotation.x = Math.sin(t * 2 * Math.PI * 0.13 + 1.3) * 0.015 + (m.headX || 0);
+        bones.head.rotation.y = Math.sin(t * 2 * Math.PI * 0.10) * 0.03 + (m.headY || 0);
+        bones.head.rotation.z = (m.headZ || 0);
+      }
+
+      // Eye/head look-at is handled globally in updateLookTracking (always on)
+
+      if (!talking && !generating) setStatus("Natural rest · waiting");
+    }
+
+    /**
+     * Strip face / look tracks so lips + camera look stay under our control.
+     *
+     * modes:
+     *  - "full"      keep body bones as authored
+     *  - "stripHead" drop head/neck/eyes (talk loop — look tracking owns head)
+     *  - "armsOnly"  wave/dismiss: only arms/hands/shoulders (idle keeps torso/head)
+     *
+     * Why armsOnly for greeting: Standing Greeting rotates spine/chest a lot.
+     * If we also strip the head and force look-at on top, the neck shears and
+     * she looks possessed. Arms-only keeps the wave while idle owns the rest.
+     */
+    function filterBodyTracks(clip, { mode = "full" } = {}) {
+      // Back-compat: older call sites passed { stripHead: true }
+      if (arguments[1] && arguments[1].stripHead && mode === "full") {
+        mode = "stripHead";
+      }
+      clip.tracks = clip.tracks.filter((tr) => {
+        const n = tr.name || "";
+        if (/expression|blink|lookAt|aa|ih|ou|ee|oh|happy|sad|angry|relaxed|surprised/i.test(n)) {
+          return false;
+        }
+        // Drop root translation so one-shots don't slide her across the stage
+        if (/\.position$/i.test(n) && /(?:^|[.|_])(hips|root|j_bip_c_hips)/i.test(n)) {
+          return false;
+        }
+        if (mode === "stripHead") {
+          // Talking arms: leave head free for eye/head tracking
+          if (/(?:^|[.|_/])(head|neck|eye|leftEye|rightEye)/i.test(n)) {
+            return false;
+          }
+        }
+        if (mode === "armsOnly") {
+          // Keep shoulders / arms / hands / fingers only
+          const keep =
+            /(?:left|right).*(?:shoulder|upperArm|lowerArm|hand|thumb|index|middle|ring|little|pinky)/i.test(n) ||
+            /(?:shoulder|upperArm|lowerArm|hand)/i.test(n);
+          // Explicitly drop spine chain / head / legs / hips
+          const drop =
+            /(?:^|[.|_/])(hips|spine|chest|upperChest|neck|head|eye|upperLeg|lowerLeg|foot|toes)/i.test(n);
+          if (drop || !keep) return false;
+        }
+        return true;
+      });
+      return clip.tracks.length > 0;
+    }
+
+    /**
+     * Load Standing Idle + Talking VRMA from GitHub pack (SkyeShark/claudes-body).
+     * Idle = default loop. Talking = arm/body loop only while she speaks.
+     * Crossfade weights so arms never use the old procedural shoulder hacks.
+     */
+    async function loadStandingIdle(vrmInstance) {
+      const animLoader = new GLTFLoader();
+      animLoader.register((parser) => new VRMAnimationLoaderPlugin(parser));
+
+      async function loadClip(url, { mode = "full", stripHead = false } = {}) {
+        const gltfVrma = await animLoader.loadAsync(url);
+        const list = gltfVrma.userData.vrmAnimations;
+        if (!list || !list.length) throw new Error("no vrmAnimations in " + url);
+        const clip = createVRMAnimationClip(list[0], vrmInstance);
+        const useMode = stripHead && mode === "full" ? "stripHead" : mode;
+        if (!filterBodyTracks(clip, { mode: useMode })) {
+          throw new Error("no bone tracks in " + url);
+        }
+        return clip;
+      }
+
+      // Prefer standing_idle; fall back to Relax if needed
+      const idleCandidates = [IDLE_VRMA_URL, "/luna-static/anims/Relax.vrma"];
+      let lastErr = null;
+      let idleClip = null;
+      let idleUrl = "";
+      for (const url of idleCandidates) {
+        try {
+          idleClip = await loadClip(url, { mode: "full" });
+          idleUrl = url;
+          break;
+        } catch (e) {
+          lastErr = e;
+          console.warn("[Luna] idle candidate failed:", url, e);
+        }
+      }
+      if (!idleClip) throw lastErr || new Error("all idle VRMA candidates failed");
+
+      idleMixer = new THREE.AnimationMixer(vrmInstance.scene);
+      idleAction = idleMixer.clipAction(idleClip);
+      idleAction.setLoop(THREE.LoopRepeat, Infinity);
+      idleAction.clampWhenFinished = false;
+      idleAction.enabled = true;
+      idleAction.setEffectiveWeight(1);
+      idleAction.play();
+      useVrmaIdle = true;
+      console.log("[Luna] idle VRMA loaded:", idleUrl, "tracks:", idleClip.tracks.length);
+
+      // Talking arm loop — same humanoid pack, only while speaking
+      hasTalkClip = false;
+      talkAction = null;
+      try {
+        const talkClip = await loadClip(TALK_VRMA_URL, { mode: "stripHead" });
+        talkAction = idleMixer.clipAction(talkClip);
+        talkAction.setLoop(THREE.LoopRepeat, Infinity);
+        talkAction.clampWhenFinished = false;
+        talkAction.enabled = false;
+        talkAction.setEffectiveWeight(0);
+        talkAction.play(); // weight 0 until she speaks
+        hasTalkClip = true;
+        console.log("[Luna] talking VRMA loaded:", TALK_VRMA_URL, "tracks:", talkClip.tracks.length);
+      } catch (e) {
+        console.warn("[Luna] talking VRMA unavailable (idle-only arms):", e);
+        hasTalkClip = false;
+        talkAction = null;
+      }
+
+      // One-shot gestures — prefer arms-only so idle keeps head/torso (no demon-neck).
+      // Fallback: full body minus head if the clip's bone names don't match arms filter.
+      gestureClips.greeting = null;
+      gestureClips.dismiss = null;
+      async function loadGesture(url, label) {
+        try {
+          const clip = await loadClip(url, { mode: "armsOnly" });
+          console.log(`[Luna] ${label} VRMA loaded (arms-only):`, url, "tracks:", clip.tracks.length);
+          return clip;
+        } catch (e1) {
+          console.warn(`[Luna] ${label} arms-only failed, trying stripHead:`, e1);
+          try {
+            const clip = await loadClip(url, { mode: "stripHead" });
+            console.log(`[Luna] ${label} VRMA loaded (stripHead):`, url, "tracks:", clip.tracks.length);
+            return clip;
+          } catch (e2) {
+            console.warn(`[Luna] ${label} VRMA unavailable:`, e2);
+            return null;
+          }
+        }
+      }
+      gestureClips.greeting = await loadGesture(GREET_VRMA_URL, "greeting");
+      gestureClips.dismiss = await loadGesture(DISMISS_VRMA_URL, "dismiss");
+
+      // When a one-shot finishes, mixer fires "finished" → return to idle
+      idleMixer.addEventListener("finished", (ev) => {
+        if (gestureAction && ev.action === gestureAction) {
+          endActiveGesture();
+        }
+      });
+
+      return true;
+    }
+
+    function setExpr(name, value) {
+      if (!vrm?.expressionManager) return;
+      try {
+        vrm.expressionManager.setValue(name, Math.max(0, Math.min(1, value)));
+      } catch (_) {}
+    }
+
+    function applyFace(t) {
+      if (!vrm?.expressionManager) return;
+
+      // --- Lip-sync (subtle mouth, not wide flapping) ---
+      let target = 0;
+      if (talking) {
+        if (audioLevel > 0.01) {
+          target = 0.06 + Math.pow(Math.min(1, audioLevel * 1.3), 0.7) * 0.42;
+        } else {
+          target = 0.08 + Math.abs(Math.sin(t * 12)) * 0.2;
+        }
+      }
+      const k = target > mouthOpen ? 0.4 : 0.22;
+      mouthOpen += (target - mouthOpen) * k;
+
+      for (const name of ["aa", "ih", "ou", "ee", "oh"]) setExpr(name, 0);
+      if (mouthOpen > 0.03) {
+        const phase = t * 9;
+        setExpr("aa", mouthOpen * (0.5 + 0.35 * Math.abs(Math.sin(phase))));
+        setExpr("oh", mouthOpen * 0.28 * (0.5 + 0.4 * Math.abs(Math.sin(phase * 0.75 + 1))));
+      }
+
+      // --- One-shot mood face: mouth kept soft; brows/eyes a bit stronger ---
+      const em = EMOTION_FACE[emotion] || EMOTION_FACE.relaxed;
+      const s = moodStrength * 0.85;
+      // Eyes/brows ride on these presets (VRoid maps brow into happy/sad/angry/surprised)
+      const eyeBoost = 1.2; // tad more brow/eye than body
+      setExpr("happy", (em.happy || 0) * s * eyeBoost);
+      setExpr("sad", (em.sad || 0) * s * eyeBoost);
+      setExpr("angry", (em.angry || 0) * s * eyeBoost);
+      setExpr("relaxed", (em.relaxed || 0) * Math.max(0.22, 1 - s * 0.35));
+      setExpr("surprised", (em.surprised || 0) * s * eyeBoost);
+
+      // Natural blink (slightly more lively)
+      const cycle = t % 4.6;
+      let blink = 0;
+      if (cycle > 4.35) blink = Math.sin(((cycle - 4.35) / 0.25) * Math.PI);
+      // Occasional extra micro-blink
+      const cycle2 = (t + 1.7) % 9.1;
+      if (cycle2 > 8.95) blink = Math.max(blink, Math.sin(((cycle2 - 8.95) / 0.15) * Math.PI) * 0.7);
+      setExpr("blink", Math.max(0, blink));
+      setExpr("blinkLeft", Math.max(0, blink));
+      setExpr("blinkRight", Math.max(0, blink));
+    }
+
+    const clock = new THREE.Clock();
+    const loader = new GLTFLoader();
+    loader.register((parser) => new VRMLoaderPlugin(parser));
+
+    /**
+     * Tear down the current VRM + AnimationMixer so a new outfit can inherit
+     * the same idle / talk / gesture system cleanly.
+     */
+    function disposeCurrentAvatar() {
+      activeGesture = null;
+      gestureAction = null;
+      gestureClips.greeting = null;
+      gestureClips.dismiss = null;
+      gestureWeight = 0;
+      speakWeight = 0;
+
+      if (idleMixer) {
+        try {
+          idleMixer.stopAllAction();
+        } catch (_) {}
+        try {
+          idleMixer.uncacheRoot(idleMixer.getRoot?.() || (vrm && vrm.scene));
+        } catch (_) {}
+        idleMixer = null;
+      }
+      idleAction = null;
+      talkAction = null;
+      hasTalkClip = false;
+      useVrmaIdle = false;
+      bones = {};
+
+      if (vrm) {
+        try {
+          scene.remove(vrm.scene);
+        } catch (_) {}
+        try {
+          if (typeof VRMUtils.deepDispose === "function") {
+            VRMUtils.deepDispose(vrm.scene);
+          } else {
+            vrm.scene.traverse((o) => {
+              if (o.geometry) {
+                try {
+                  o.geometry.dispose();
+                } catch (_) {}
+              }
+              if (o.material) {
+                const mats = Array.isArray(o.material) ? o.material : [o.material];
+                for (const m of mats) {
+                  if (!m) continue;
+                  for (const key of Object.keys(m)) {
+                    const val = m[key];
+                    if (val && val.isTexture) {
+                      try {
+                        val.dispose();
+                      } catch (_) {}
+                    }
+                  }
+                  try {
+                    m.dispose();
+                  } catch (_) {}
+                }
+              }
+            });
+          }
+        } catch (_) {}
+        vrm = null;
+      }
+    }
+
+    /**
+     * Load an official outfit VRM and re-bind the shared VRMA animation system
+     * (idle + talking + greeting/dismiss). Lip-sync / mood / look-at keep running.
+     * Outfit UI strip lives in the parent Gradio page (below the avatar window).
+     */
+    async function loadAvatar(outfitId, { playGreeting = false, frameCamera = false } = {}) {
+      const id = resolveOutfitId(outfitId);
+      const outfit = OUTFIT_BY_ID[id] || OUTFIT_BY_ID[DEFAULT_OUTFIT_ID] || OUTFITS[0];
+      if (!outfit) {
+        setStatus("No outfits configured");
+        return false;
+      }
+      const gen = ++avatarLoadGen;
+      avatarLoading = true;
+      loadingOutfitId = id;
+      setStatus(`Loading ${outfit.label}…`);
+
+      try {
+        disposeCurrentAvatar();
+        if (gen !== avatarLoadGen) return false;
+
+        // Cache-bust so a swap always re-fetches after a failed partial load
+        const vrmUrl = outfit.vrm + (outfit.vrm.includes("?") ? "&" : "?") + "t=" + Date.now();
+        const gltf = await loader.loadAsync(vrmUrl);
+        if (gen !== avatarLoadGen) return false;
+
+        const next = gltf.userData.vrm;
+        if (!next) throw new Error("Not a valid VRM: " + outfit.vrm);
+
+        VRMUtils.removeUnnecessaryVertices(gltf.scene);
+        VRMUtils.rotateVRM0(next);
+        next.scene.traverse((o) => {
+          o.frustumCulled = false;
+        });
+        scene.add(next.scene);
+        vrm = next;
+        currentOutfitId = outfit.id;
+        cacheBones();
+        // Immediate natural hang so she never flashes T-pose while VRMA loads
+        applyRestPose();
+
+        const box = new THREE.Box3().setFromObject(vrm.scene);
+        const size = box.getSize(new THREE.Vector3());
+        const center = box.getCenter(new THREE.Vector3());
+        if (frameCamera) {
+          controls.target.set(center.x, center.y + size.y * 0.08, center.z);
+          camera.position.set(
+            center.x,
+            center.y + size.y * 0.1,
+            center.z + Math.max(size.y * 1.25, 1.5)
+          );
+        } else {
+          // Outfit swap: keep orbit angle/zoom; nudge look-target height if scale differs
+          controls.target.y = center.y + size.y * 0.08;
+        }
+        controls.update();
+
+        setStatus("Loading natural idle…");
+        try {
+          await loadStandingIdle(vrm);
+          if (gen !== avatarLoadGen) return false;
+          // Greeting only on first page open — not every outfit click
+          if (playGreeting && gestureClips.greeting) {
+            playOneShotGesture("greeting");
+            setStatus("Welcome…");
+          } else {
+            setStatus(`${outfit.label} ready · standing idle · drag to rotate`);
+          }
+        } catch (idleErr) {
+          console.warn("[Luna] VRMA idle unavailable, rest pose fallback:", idleErr);
+          applyRestPose();
+          useVrmaIdle = false;
+          setStatus(`${outfit.label} ready — rest pose · drag to rotate`);
+        }
+
+        try {
+          parent.postMessage(
+            { type: "luna-outfit-changed", id: currentOutfitId, label: outfit.label },
+            "*"
+          );
+        } catch (_) {}
+        console.log("[Luna] outfit loaded:", outfit.id, outfit.vrm);
+        return true;
+      } catch (e) {
+        if (gen !== avatarLoadGen) return false;
+        console.error("[Luna] outfit load failed:", outfit.vrm, e);
+        setStatus("VRM failed: " + (e.message || e));
+        return false;
+      } finally {
+        if (gen === avatarLoadGen) {
+          avatarLoading = false;
+          loadingOutfitId = null;
+        }
+      }
+    }
+
+    async function selectOutfit(outfitId, opts = {}) {
+      const id = resolveOutfitId(outfitId);
+      // Already loading this outfit — ignore duplicate postMessages / retries
+      if (loadingOutfitId === id) return;
+      // Same outfit already active and fully loaded — no-op
+      if (id === currentOutfitId && vrm && !opts.force && !avatarLoading) return;
+      await loadAvatar(id, {
+        playGreeting: !!opts.playGreeting,
+        frameCamera: !!opts.frameCamera,
+      });
+    }
+
+    // First load: default outfit (or ?outfit=) + welcome greeting once
+    await loadAvatar(currentOutfitId, { playGreeting: true, frameCamera: true });
+    try {
+      parent.postMessage(
+        { type: "luna-vrm-ready", outfitId: currentOutfitId },
+        "*"
+      );
+    } catch (_) {}
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+      const t = clock.elapsedTime;
+      const now = performance.now();
+      controls.update();
+      updateMoodStrength(now);
+      if (vrm) {
+        // 1) Weights: idle / talk-arms / greeting / dismiss, then advance mixer
+        updateBodyAnimWeights(dt);
+        if (idleMixer) idleMixer.update(dt);
+        applyCalmIdle(t, dt);
+        // 2) Eyes + light head tracking only (do not drive arms here)
+        updateLookTracking(dt);
+        // 3) Face / lips, then VRM springs / lookAt internals
+        applyFace(t);
+        vrm.update(dt);
+      }
+      renderer.render(scene, camera);
+    }
+    animate();
+  </script>
+</body>
+</html>

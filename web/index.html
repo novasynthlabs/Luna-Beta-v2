@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Luna</title>
+  <link rel="stylesheet" href="/css/style.css" />
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+      "@pixiv/three-vrm": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.3.4/lib/three-vrm.module.min.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <!--
+    Optional alternate UI shell.
+    Primary app is Gradio at / (app.py). This layout mirrors the same UX:
+    single viewport, gear → right settings drawer, status under avatar.
+  -->
+  <div id="app">
+    <!-- LEFT: VRM avatar -->
+    <section id="avatar-pane">
+      <canvas id="vrm-canvas"></canvas>
+
+      <div id="avatar-overlay">
+        <div class="top-row"></div>
+        <div class="bottom-row">
+          <div id="vrm-status">Loading official Luna avatar…</div>
+        </div>
+      </div>
+
+      <div id="drop-hint">
+        <div class="card">
+          <strong>Official Luna avatar</strong>
+          Default experience is locked to <code>Luna.vrm</code>.<br />
+          Custom characters may be added later as a separate feature.
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT: chat (main focus when settings closed) -->
+    <section id="chat-pane">
+      <header class="app-header">
+        <div>
+          <h1>🌙 <span>Luna</span></h1>
+          <div class="sub">
+            <span id="status-dot"></span><span id="status-text">Starting…</span>
+          </div>
+        </div>
+        <button
+          class="gear-btn"
+          id="btn-settings"
+          type="button"
+          title="Settings"
+          aria-label="Open settings"
+        >⚙</button>
+      </header>
+
+      <div id="chat-log" aria-live="polite"></div>
+
+      <div id="composer">
+        <div id="composer-row">
+          <textarea
+            id="message-input"
+            placeholder="Say something to Luna…"
+            rows="2"
+          ></textarea>
+          <button id="send-btn" type="button">Send</button>
+        </div>
+        <div id="controls-row">
+          <label class="check">
+            <input type="checkbox" id="voice-toggle" />
+            Voice replies (Edge TTS)
+          </label>
+          <button class="ghost-btn" id="btn-clear" type="button">Clear chat</button>
+          <button class="ghost-btn danger" id="btn-wipe" type="button" title="Erase JSON + vector long-term memory">Wipe all memory</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Backdrop + right-side settings drawer -->
+  <div id="settings-backdrop" hidden></div>
+  <aside id="settings" aria-label="Settings panel" aria-hidden="true">
+    <div class="drawer-head">
+      <h2>Settings</h2>
+      <button type="button" class="ghost-btn" id="btn-settings-close">Close</button>
+    </div>
+
+    <h3>Ollama</h3>
+    <label class="field" for="ollama-model">Model name</label>
+    <input id="ollama-model" type="text" value="mistral-nemo:12b-instruct-2407-q4_K_M" placeholder="mistral-nemo:12b-instruct-2407-q4_K_M or luna" />
+
+    <h3>Generation</h3>
+    <div class="row">
+      <div>
+        <label class="field" for="temperature">Temperature</label>
+        <input id="temperature" type="number" min="0" max="1.5" step="0.05" value="0.72" />
+      </div>
+      <div>
+        <label class="field" for="max-tokens">Max tokens</label>
+        <input id="max-tokens" type="number" min="64" max="2048" step="32" value="750" />
+      </div>
+      <div>
+        <label class="field" for="top-p">Top-p</label>
+        <input id="top-p" type="number" min="0.1" max="1" step="0.05" value="0.90" />
+      </div>
+    </div>
+
+    <h3>Style (optional)</h3>
+    <p class="hint-block">
+      <strong>Luna’s core personality is hard-coded and cannot be overwritten.</strong>
+      Use this only for light delivery notes.
+    </p>
+    <textarea id="system-prompt" spellcheck="false" placeholder="Optional style notes…"></textarea>
+
+    <div class="actions">
+      <button id="btn-connect" type="button">Save &amp; Connect</button>
+    </div>
+    <div id="settings-status"></div>
+  </aside>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
