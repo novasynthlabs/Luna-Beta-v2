@@ -1,5 +1,8 @@
 # Luna Companion
 
+<img width="1056" height="594" alt="Luna-readme-header" src="https://github.com/user-attachments/assets/ba8c7d6f-893e-4f4c-9765-d2385a9a8550" />
+
+
 **Luna** is a local AI companion you run on your own machine. She talks through [Ollama](https://ollama.com), speaks with [Edge TTS](https://github.com/rany2/edge-tts), and appears as a 3D [VRM](https://vrm.dev/) avatar in the browser.
 
 This repository is the public home of the **luna-companion** app.
@@ -275,3 +278,4 @@ If you redistribute Luna, keep this section and `static/anims/CREDITS.txt` with 
 ---
 
 **Luna is meant to feel like one companion — local, kind, and intentionally herself.**
+<img width="1675" height="528" alt="luna-readme-bottom" src="https://github.com/user-attachments/assets/02586007-ccd6-4752-87c2-591d8a66f4ef" />
