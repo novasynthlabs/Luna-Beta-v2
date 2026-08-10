@@ -273,7 +273,6 @@ Optional personal cloud chat: [xAI Grok](https://x.ai/), [Anthropic Claude](http
 - **luna-companion** — https://github.com/novasynthlabs/luna-companion  
 - Animation credit file (detail): [`static/anims/CREDITS.txt`](static/anims/CREDITS.txt)
 
-If you redistribute Luna, keep this section and `static/anims/CREDITS.txt` with the bundle.
 
 ---
 
